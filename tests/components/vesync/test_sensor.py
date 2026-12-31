@@ -1,8 +1,9 @@
 """Tests for the sensor module."""
 
+from copy import copy
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -12,14 +13,24 @@ from pytest_homeassistant.common import (
     async_load_json_object_fixture,
 )
 from pytest_homeassistant.test_util.aiohttp import AiohttpClientMocker
+from pyvesync.base_devices.fan_base import FanState
 from pyvesync.const import AirQualityLevel, ProductTypes
 from pyvesync.devices.vesyncpurifier import VeSyncAirBypass, VeSyncAirEleva
 from syrupy.assertion import SnapshotAssertion
 
 from homeassistant.components.fan import DOMAIN as FAN_DOMAIN
 from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
-from homeassistant.components.vesync.const import DOMAIN, UPDATE_INTERVAL
-from homeassistant.const import STATE_UNKNOWN, EntityCategory
+from homeassistant.components.vesync.const import (
+    DOMAIN,
+    UPDATE_INTERVAL,
+    UPDATE_INTERVAL_DEVICES,
+)
+from homeassistant.const import (
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    EntityCategory,
+    Platform,
+)
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
@@ -268,6 +279,29 @@ async def test_air_quality(
     assert state.state == expected_state
 
 
+async def test_fan_air_quality(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    aioclient_mock: AiohttpClientMocker,
+    freezer: FrozenDateTimeFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discover a fan's air quality when it first reports a rating."""
+    mock_devices_response(aioclient_mock, "SmartTowerFan")
+    monkeypatch.setattr(FanState, "air_quality_string", None, raising=False)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    entity_id = "sensor.smarttowerfan_air_quality"
+    assert hass.states.get(entity_id) is None
+
+    monkeypatch.setattr(FanState, "air_quality_string", "good")
+    freezer.tick(timedelta(seconds=UPDATE_INTERVAL + 1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.is_state(entity_id, "good")
+
+
 async def test_humidity(
     hass: HomeAssistant, humidifier_config_entry: MockConfigEntry
 ) -> None:
@@ -432,14 +466,9 @@ async def test_aqi_not_registered_for_other_purifiers(
     )
 
 
-async def test_optional_air_quality_sensors_absent_when_values_missing(
-    hass: HomeAssistant,
-    config_entry: MockConfigEntry,
-    manager: MagicMock,
-    fan: Mock,
-    entity_registry: er.EntityRegistry,
-) -> None:
-    """Test optional sensors are not created when device values are missing."""
+@pytest.fixture
+def eleva(fan: Mock) -> Mock:
+    """Return an Eleva without its optional readings."""
     fan.__class__ = VeSyncAirEleva
     fan.cid = "missingvalues"
     fan.sub_device_no = 0
@@ -462,7 +491,38 @@ async def test_optional_air_quality_sensors_absent_when_values_missing(
         pm25=None,
     )
 
-    manager._dev_list["fans"].append(fan)
+    return fan
+
+
+async def test_unlisted_air_quality(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    manager: MagicMock,
+    eleva: Mock,
+) -> None:
+    """Discover the sensor but report an unlisted air quality as unknown."""
+    eleva.product_type = ProductTypes.PURIFIER
+    eleva.state.air_quality_string = "fair"
+    manager._dev_list["fans"].append(eleva)
+
+    with patch("homeassistant.components.vesync.PLATFORMS", [Platform.SENSOR]):
+        assert await hass.config_entries.async_setup(config_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert hass.states.is_state(
+        "sensor.purifier_without_optional_values_air_quality", STATE_UNKNOWN
+    )
+
+
+async def test_optional_air_quality_sensors_absent_when_values_missing(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    manager: MagicMock,
+    eleva: Mock,
+    entity_registry: er.EntityRegistry,
+) -> None:
+    """Test optional sensors are not created when device values are missing."""
+    manager._dev_list["fans"].append(eleva)
 
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()
@@ -479,6 +539,176 @@ async def test_optional_air_quality_sensors_absent_when_values_missing(
             )
             is None
         ), f"Sensor unexpectedly registered without a value: {key}"
+
+
+@pytest.mark.parametrize(
+    ("attribute", "key"),
+    [
+        pytest.param("pm25", "pm25", id="pm25"),
+        pytest.param("humidity", "humidity", id="humidity"),
+        pytest.param("aq_percent", "aqi", id="aqi"),
+        pytest.param("pre_filter_life", "pre-filter-life", id="pre_filter"),
+    ],
+)
+async def test_late_sensor_reading(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    manager: MagicMock,
+    eleva: Mock,
+    entity_registry: er.EntityRegistry,
+    freezer: FrozenDateTimeFactory,
+    attribute: str,
+    key: str,
+) -> None:
+    """Discover zero readings and retain the sensor through a reload with no data."""
+    manager._dev_list["fans"].append(eleva)
+    setattr(eleva.state, attribute, None)
+    unique_id = f"missingvalues0-{key}"
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert entity_registry.async_get_entity_id(SENSOR_DOMAIN, DOMAIN, unique_id) is None
+
+    async def poll() -> None:
+        freezer.tick(timedelta(seconds=UPDATE_INTERVAL + 1))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    setattr(eleva.state, attribute, 0)
+    await poll()
+    entity_id = entity_registry.async_get_entity_id(SENSOR_DOMAIN, DOMAIN, unique_id)
+    assert entity_id is not None
+    assert hass.states.is_state(entity_id, "0")
+
+    setattr(eleva.state, attribute, None)
+    await poll()
+    assert hass.states.is_state(entity_id, STATE_UNKNOWN)
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.is_state(entity_id, STATE_UNKNOWN)
+
+    delattr(eleva.state, attribute)
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.states.is_state(entity_id, STATE_UNKNOWN)
+
+    eleva.state.connection_status = "offline"
+    await poll()
+    assert hass.states.is_state(entity_id, STATE_UNAVAILABLE)
+
+    eleva.state.connection_status = "online"
+    setattr(eleva.state, attribute, 7)
+    await poll()
+    assert hass.states.is_state(entity_id, "7")
+
+
+async def test_sensor_after_device_rediscovery(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    manager: MagicMock,
+    eleva: Mock,
+    outlet: Mock,
+    entity_registry: er.EntityRegistry,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Discover a sensor again after the purifier leaves and rejoins the account."""
+    manager._dev_list["outlets"].append(outlet)
+    manager._dev_list["fans"].append(eleva)
+    eleva.state.pm25 = 6
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    unique_id = "missingvalues0-pm25"
+    entity_id = entity_registry.async_get_entity_id(SENSOR_DOMAIN, DOMAIN, unique_id)
+    assert entity_id is not None
+
+    assert await hass.config_entries.async_reload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    manager.get_devices = AsyncMock(
+        side_effect=lambda: manager._dev_list["fans"].remove(eleva)
+    )
+    freezer.tick(timedelta(seconds=UPDATE_INTERVAL_DEVICES))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entity_registry.async_get_entity_id(SENSOR_DOMAIN, DOMAIN, unique_id) is None
+
+    replacement = copy(eleva)
+    replacement.state = copy(eleva.state)
+    replacement.state.pm25 = None
+    replacement.state.pm1 = 0
+
+    async def update() -> None:
+        """Poll while the rejoining device is updating before discovery."""
+        freezer.tick(timedelta(seconds=UPDATE_INTERVAL + 1))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert (
+            entity_registry.async_get_entity_id(
+                SENSOR_DOMAIN, DOMAIN, "missingvalues0-pm1"
+            )
+            is None
+        )
+
+    replacement.update = AsyncMock(side_effect=update)
+    manager.get_devices = AsyncMock(
+        side_effect=lambda: manager._dev_list["fans"].append(replacement)
+    )
+    await hass.services.async_call(DOMAIN, "update_devices", {}, blocking=True)
+    await hass.async_block_till_done()
+    replacement.update.assert_awaited_once()
+    assert entity_registry.async_get_entity_id(SENSOR_DOMAIN, DOMAIN, unique_id) is None
+    assert (
+        entity_registry.async_get_entity_id(SENSOR_DOMAIN, DOMAIN, "missingvalues0-pm1")
+        is not None
+    )
+
+    replacement.state.pm25 = 4
+    freezer.tick(timedelta(seconds=UPDATE_INTERVAL + 1))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert hass.states.is_state(entity_id, "4")
+    assert "already exists" not in caplog.text
+
+
+async def test_poll_only_while_readings_pending(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    manager: MagicMock,
+    eleva: Mock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """With no enabled entities, poll only until the last optional reading arrives."""
+    hass.config_entries.async_update_entry(config_entry, pref_disable_new_entities=True)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    async def poll() -> None:
+        freezer.tick(timedelta(seconds=UPDATE_INTERVAL + 1))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    await poll()
+    manager.update_all_devices.assert_not_awaited()
+
+    manager.get_devices = AsyncMock(
+        side_effect=lambda: manager._dev_list["fans"].append(eleva)
+    )
+    await hass.services.async_call(DOMAIN, "update_devices", {}, blocking=True)
+    await hass.async_block_till_done()
+    manager.update_all_devices.reset_mock()
+    eleva.state.aq_percent = 12
+    eleva.state.carbon_filter_life = 50
+    eleva.state.pre_filter_life = 60
+    eleva.state.filter_remain_day = 70
+    eleva.state.filter_life = 95
+    eleva.state.air_quality_string = "good"
+    eleva.state.pm1 = 1
+    eleva.state.pm10 = 2
+    eleva.state.pm25 = 3
+    await poll()
+    manager.update_all_devices.assert_awaited_once()
+    await poll()
+    manager.update_all_devices.assert_awaited_once()
 
 
 DRYING_END_ENTITY = "sensor.humidifier_6000s_drying_end_time"

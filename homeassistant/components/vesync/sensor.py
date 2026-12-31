@@ -1,10 +1,10 @@
 """Support for voltage, power & energy sensors for VeSync outlets."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
-from typing import Any, override
+from typing import Any, Literal, cast, override
 
 from pyvesync.base_devices.fryer_base import FryerState
 from pyvesync.base_devices.vesyncbasedevice import VeSyncBaseDevice
@@ -12,7 +12,6 @@ from pyvesync.const import (
     RUNNING_STATUSES,
     AirFryerChamber,
     AirFryerFeatures,
-    AirQualityLevel,
     DryingModes,
     HumidifierFeatures,
     TemperatureUnits,
@@ -22,6 +21,7 @@ from pyvesync.device_container import DeviceContainer
 from pyvesync.devices.vesyncpurifier import VeSyncAirEleva, VeSyncAirSprout
 
 from homeassistant.components.sensor import (
+    DOMAIN as SENSOR_DOMAIN,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
@@ -38,18 +38,19 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.typing import StateType
+from homeassistant.helpers.typing import StateType, Undefined
 from homeassistant.util import dt as dt_util
 from homeassistant.util.variance import ignore_variance
 
 from .common import (
+    device_id,
     is_air_fryer,
     is_humidifier,
     is_outlet,
     is_pedestal_fan,
-    is_purifier,
     rgetattr,
 )
 from .const import AIR_FRYER_MODE_MAP, VS_DISCOVERY
@@ -65,6 +66,10 @@ PARALLEL_UPDATES = 0
 class VeSyncSensorEntityDescription(SensorEntityDescription):
     """Describe VeSync sensor entity."""
 
+    # Use the pyvesync attribute as the key unless backward compatibility
+    # requires a different key to preserve existing entity unique IDs.
+    state_attribute_name: str | None = None
+    wait_for_reading: Callable[[VeSyncBaseDevice[Any]], bool] = lambda _: False
     exists_fn: Callable[[VeSyncBaseDevice[Any]], bool]
 
     value_fn: Callable[[VeSyncBaseDevice[Any]], StateType] | None = None
@@ -75,6 +80,25 @@ class VeSyncSensorEntityDescription(SensorEntityDescription):
     # How far the end time may move before it is updated; defaults to the
     # device's time unit.
     end_time_variance: timedelta | None = None
+
+    @property
+    def source_attribute(self) -> str:
+        """Return the pyvesync state attribute for this sensor."""
+        return self.state_attribute_name or self.key.replace("-", "_")
+
+
+@dataclass(frozen=True, kw_only=True)
+class VeSyncMeasurementDescription(VeSyncSensorEntityDescription):
+    """Discover optional measurements when the first reading arrives."""
+
+    exists_fn: Callable[[VeSyncBaseDevice[Any]], bool] = lambda _: True
+    wait_for_reading: Callable[[VeSyncBaseDevice[Any]], bool] = lambda _: True
+    state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT
+
+
+def _supports_aqi(device: VeSyncBaseDevice[Any]) -> bool:
+    """Return whether pyvesync stores an AQI in aq_percent for this model."""
+    return isinstance(device, (VeSyncAirEleva, VeSyncAirSprout))
 
 
 def _get_cook_status(state: FryerState) -> str | None:
@@ -125,127 +149,114 @@ END_TIME_VARIANCE_MINUTES = timedelta(seconds=90)
 DRYING_END_TIME_VARIANCE = timedelta(minutes=5)
 
 
-def _get_air_quality(device: VeSyncBaseDevice[Any]) -> str | None:
-    """Return the air quality level, mapping unknown to None."""
-    if not is_purifier(device):
-        return None
-    value = device.state.air_quality_string
-    if value == str(AirQualityLevel.UNKNOWN):
-        return None
-    return value
-
-
-SENSORS: tuple[VeSyncSensorEntityDescription, ...] = (
-    VeSyncSensorEntityDescription(
-        key="filter-life",
-        translation_key="filter_life",
+def _filter_life(key: str) -> VeSyncMeasurementDescription:
+    """Describe a filter life percentage."""
+    return VeSyncMeasurementDescription(
+        key=key,
+        translation_key=key.replace("-", "_"),
         native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda device: device.state.filter_life,
-        exists_fn=lambda device: rgetattr(device, "state.filter_life") is not None,
-    ),
-    VeSyncSensorEntityDescription(
+    )
+
+
+def _pm_air_sensor(device_class: SensorDeviceClass) -> VeSyncMeasurementDescription:
+    """Describe a particulate matter concentration."""
+    return VeSyncMeasurementDescription(
+        key=device_class.value,
+        device_class=device_class,
+        native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
+    )
+
+
+def _outlet_energy_history(
+    period: Literal["week", "month", "year"],
+) -> VeSyncSensorEntityDescription:
+    """Describe a plug's energy use over a reporting period."""
+    return VeSyncSensorEntityDescription(
+        key=f"energy-{period}ly",
+        state_attribute_name=f"{period}ly_history.totalEnergy",
+        translation_key=f"energy_{period}",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        exists_fn=is_outlet,
+        # Weekly and monthly totals can fall without a reset on plugs with rolling
+        # windows, so neither has a state class.
+        state_class=SensorStateClass.TOTAL_INCREASING if period == "year" else None,
+    )
+
+
+def _fryer_temperature(
+    key: str, state_value_fn: Callable[[FryerState], StateType]
+) -> VeSyncSensorEntityDescription:
+    """Describe a fryer chamber temperature in the device's unit."""
+    return VeSyncSensorEntityDescription(
+        key=key,
+        translation_key=key,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        use_device_temperature_unit=True,
+        state_class=SensorStateClass.MEASUREMENT,
+        exists_fn=is_air_fryer,
+        state_value_fn=state_value_fn,
+    )
+
+
+SENSOR_DESCRIPTIONS = (
+    # Filter life (purifiers and humidifiers) and purifier AQI
+    _filter_life("filter-life"),
+    VeSyncMeasurementDescription(
         key="aqi",
+        state_attribute_name="aq_percent",
         device_class=SensorDeviceClass.AQI,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.aq_percent,
-        exists_fn=lambda device: (
-            isinstance(device, (VeSyncAirEleva, VeSyncAirSprout))
-            and rgetattr(device, "state.aq_percent") is not None
-        ),
+        exists_fn=_supports_aqi,
     ),
-    VeSyncSensorEntityDescription(
-        key="carbon-filter-life",
-        translation_key="carbon_filter_life",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda device: device.state.carbon_filter_life,
-        exists_fn=lambda device: (
-            rgetattr(device, "state.carbon_filter_life") is not None
-        ),
-    ),
-    VeSyncSensorEntityDescription(
-        key="pre-filter-life",
-        translation_key="pre_filter_life",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda device: device.state.pre_filter_life,
-        exists_fn=lambda device: rgetattr(device, "state.pre_filter_life") is not None,
-    ),
-    VeSyncSensorEntityDescription(
+    # Additional purifier filters and replacement timing
+    _filter_life("carbon-filter-life"),
+    _filter_life("pre-filter-life"),
+    VeSyncMeasurementDescription(
         key="filter-remaining-days",
+        state_attribute_name="filter_remain_day",
         translation_key="filter_remaining_days",
         device_class=SensorDeviceClass.DURATION,
         native_unit_of_measurement=UnitOfTime.DAYS,
-        state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda device: device.state.filter_remain_day,
-        exists_fn=lambda device: (
-            rgetattr(device, "state.filter_remain_day") is not None
-        ),
     ),
-    VeSyncSensorEntityDescription(
-        key="hepa_filter_life",
-        translation_key="hepa_filter_life",
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda device: device.state.hepa_filter_life,
-        exists_fn=lambda device: (
-            is_humidifier(device) and device.state.hepa_filter_life is not None
-        ),
-    ),
-    VeSyncSensorEntityDescription(
+    # Humidifier HEPA filter life
+    _filter_life("hepa_filter_life"),
+    # Air quality ratings and pollutant readings
+    VeSyncMeasurementDescription(
         key="air-quality",
+        state_attribute_name="air_quality_string",
         translation_key="air_quality",
+        state_class=None,
         device_class=SensorDeviceClass.ENUM,
         options=["excellent", "good", "moderate", "poor"],
-        value_fn=_get_air_quality,
-        exists_fn=(
-            lambda device: rgetattr(device, "state.air_quality_string") is not None
-        ),
     ),
-    VeSyncSensorEntityDescription(
-        key="pm1",
-        device_class=SensorDeviceClass.PM1,
-        native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.pm1,
-        exists_fn=lambda device: rgetattr(device, "state.pm1") is not None,
-    ),
-    VeSyncSensorEntityDescription(
-        key="pm10",
-        device_class=SensorDeviceClass.PM10,
-        native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.pm10,
-        exists_fn=lambda device: rgetattr(device, "state.pm10") is not None,
-    ),
-    VeSyncSensorEntityDescription(
-        key="pm25",
-        device_class=SensorDeviceClass.PM25,
-        native_unit_of_measurement=UnitOfDensity.MICROGRAMS_PER_CUBIC_METER,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.pm25,
-        exists_fn=lambda device: rgetattr(device, "state.pm25") is not None,
-    ),
-    VeSyncSensorEntityDescription(
+    _pm_air_sensor(SensorDeviceClass.PM1),
+    _pm_air_sensor(SensorDeviceClass.PM10),
+    _pm_air_sensor(SensorDeviceClass.PM25),
+    VeSyncMeasurementDescription(
         key="co2",
         device_class=SensorDeviceClass.CO2,
         native_unit_of_measurement=UnitOfRatio.PARTS_PER_MILLION,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.co2,
-        exists_fn=lambda device: is_purifier(device) and device.state.co2 is not None,
     ),
-    VeSyncSensorEntityDescription(
+    VeSyncMeasurementDescription(
         key="voc",
         translation_key="voc",
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.voc,
-        exists_fn=lambda device: is_purifier(device) and device.state.voc is not None,
+    ),
+    # Humidity and temperature
+    VeSyncMeasurementDescription(
+        key="humidity",
+        device_class=SensorDeviceClass.HUMIDITY,
+        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
+        # Humidifiers always support humidity, even before the first reading.
+        wait_for_reading=lambda device: not is_humidifier(device),
+    ),
+    VeSyncMeasurementDescription(
+        key="temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
+        # pyvesync scales only pedestal fan readings to °F; tower fan scale is unconfirmed.
+        exists_fn=lambda device: is_humidifier(device) or is_pedestal_fan(device),
     ),
     VeSyncSensorEntityDescription(
         key="power",
@@ -253,51 +264,19 @@ SENSORS: tuple[VeSyncSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         native_unit_of_measurement=UnitOfPower.WATT,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.power,
         exists_fn=is_outlet,
     ),
     VeSyncSensorEntityDescription(
         key="energy",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        exists_fn=is_outlet,
         translation_key="energy_today",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         state_class=SensorStateClass.TOTAL_INCREASING,
-        value_fn=lambda device: device.state.energy,
-        exists_fn=is_outlet,
     ),
-    VeSyncSensorEntityDescription(
-        key="energy-weekly",
-        translation_key="energy_week",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        # No state class: a rolling window on some plugs, so it can drop without a reset
-        value_fn=lambda device: getattr(
-            device.state.weekly_history, "totalEnergy", None
-        ),
-        exists_fn=is_outlet,
-    ),
-    VeSyncSensorEntityDescription(
-        key="energy-monthly",
-        translation_key="energy_month",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        # No state class: a rolling window on some plugs, so it can drop without a reset
-        value_fn=lambda device: getattr(
-            device.state.monthly_history, "totalEnergy", None
-        ),
-        exists_fn=is_outlet,
-    ),
-    VeSyncSensorEntityDescription(
-        key="energy-yearly",
-        translation_key="energy_year",
-        device_class=SensorDeviceClass.ENERGY,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        value_fn=lambda device: getattr(
-            device.state.yearly_history, "totalEnergy", None
-        ),
-        exists_fn=is_outlet,
-    ),
+    _outlet_energy_history("week"),
+    _outlet_energy_history("month"),
+    _outlet_energy_history("year"),
     VeSyncSensorEntityDescription(
         key="voltage",
         translation_key="current_voltage",
@@ -305,28 +284,7 @@ SENSORS: tuple[VeSyncSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda device: device.state.voltage,
         exists_fn=is_outlet,
-    ),
-    VeSyncSensorEntityDescription(
-        key="humidity",
-        device_class=SensorDeviceClass.HUMIDITY,
-        native_unit_of_measurement=UnitOfRatio.PERCENTAGE,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.humidity,
-        exists_fn=is_humidifier,
-    ),
-    VeSyncSensorEntityDescription(
-        key="temperature",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        native_unit_of_measurement=UnitOfTemperature.FAHRENHEIT,
-        state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda device: device.state.temperature,
-        # pyvesync scales only pedestal fan readings to °F; tower fan scale is unconfirmed.
-        exists_fn=lambda device: (
-            (is_humidifier(device) or is_pedestal_fan(device))
-            and device.state.temperature is not None
-        ),
     ),
     VeSyncSensorEntityDescription(
         key="drying_end_time",
@@ -371,24 +329,8 @@ SENSORS: tuple[VeSyncSensorEntityDescription, ...] = (
         exists_fn=lambda device: is_air_fryer(device) and device.is_dual_chamber,
         options=list(ACTIVE_BASKETS.values()),
     ),
-    VeSyncSensorEntityDescription(
-        key="current_temp",
-        translation_key="current_temp",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        use_device_temperature_unit=True,
-        state_class=SensorStateClass.MEASUREMENT,
-        state_value_fn=lambda state: state.current_temp,
-        exists_fn=is_air_fryer,
-    ),
-    VeSyncSensorEntityDescription(
-        key="cook_set_temp",
-        translation_key="cook_set_temp",
-        device_class=SensorDeviceClass.TEMPERATURE,
-        use_device_temperature_unit=True,
-        state_class=SensorStateClass.MEASUREMENT,
-        state_value_fn=lambda state: state.cook_set_temp,
-        exists_fn=is_air_fryer,
-    ),
+    _fryer_temperature("current_temp", lambda state: state.current_temp),
+    _fryer_temperature("cook_set_temp", lambda state: state.cook_set_temp),
     VeSyncSensorEntityDescription(
         key="cook_set_time",
         translation_key="cook_set_time",
@@ -423,51 +365,93 @@ async def async_setup_entry(
     config_entry: VesyncConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up switches."""
-
+    """Set up VeSync sensors."""
     coordinator = config_entry.runtime_data
+    type Candidate = tuple[VeSyncBaseDevice[Any], VeSyncSensorEntityDescription]
+    pending: list[Candidate] = []
+    unsubscribe: Callable[[], None] | None = None
 
     @callback
-    def discover(devices: list[VeSyncBaseDevice[Any]]) -> None:
-        """Add new devices to platform."""
-        _setup_entities(devices, async_add_entities, coordinator)
+    def stop_listening() -> None:
+        """Stop checking for optional readings."""
+        nonlocal unsubscribe
+        if unsubscribe is not None:
+            unsubscribe()
+            unsubscribe = None
+
+    @callback
+    def add_sensors(candidates: Iterable[Candidate], *, refresh: bool) -> None:
+        """Add sensors and keep only supported readings still missing."""
+        nonlocal unsubscribe
+        registered = set()
+        if not refresh:
+            registered = {
+                entry.unique_id
+                for entry in er.async_entries_for_config_entry(
+                    er.async_get(hass), config_entry.entry_id
+                )
+                if entry.domain == SENSOR_DOMAIN
+            }
+        entities: list[VeSyncSensorEntity] = []
+        for device, description in candidates:
+            if not description.exists_fn(device):
+                continue
+            if (
+                description.wait_for_reading(device)
+                and f"{device_id(device)}-{description.key}" not in registered
+            ):
+                reading = getattr(
+                    device.state,
+                    description.source_attribute,
+                    Undefined,
+                )
+                if reading is Undefined:
+                    continue
+                if reading is None:
+                    pending.append((device, description))
+                    continue
+            chambers: tuple[int | None, ...] = (None,)
+            if description.state_value_fn is not None and is_air_fryer(device):
+                chambers = (1, 2) if device.is_dual_chamber else (1,)
+            entities.extend(
+                VeSyncSensorEntity(device, description, coordinator, chamber=chamber)
+                for chamber in chambers
+            )
+
+        if entities:
+            async_add_entities(entities, update_before_add=not refresh)
+        if not pending:
+            stop_listening()
+        elif unsubscribe is None:
+            unsubscribe = coordinator.async_add_listener(check_readings)
+
+    @callback
+    def check_readings() -> None:
+        """Retry only devices already discovered, even if a CID was reused."""
+        nonlocal pending
+        current = {id(device) for device in coordinator.manager.devices}
+        waiting, pending = pending, []
+        add_sensors((pair for pair in waiting if id(pair[0]) in current), refresh=True)
+
+    @callback
+    def discover(devices: DeviceContainer | list[VeSyncBaseDevice[Any]]) -> None:
+        """Discover sensors for new devices."""
+        add_sensors(
+            (
+                (device, description)
+                for device in devices
+                for description in SENSOR_DESCRIPTIONS
+            ),
+            refresh=False,
+        )
 
     config_entry.async_on_unload(
         async_dispatcher_connect(
             hass, VS_DISCOVERY.format(config_entry.entry_id), discover
         )
     )
-
-    _setup_entities(
-        config_entry.runtime_data.manager.devices, async_add_entities, coordinator
-    )
-
-
-@callback
-def _setup_entities(
-    devices: DeviceContainer | list[VeSyncBaseDevice[Any]],
-    async_add_entities: AddConfigEntryEntitiesCallback,
-    coordinator: VeSyncDataCoordinator,
-) -> None:
-    """Check if device is online and add entity."""
-
-    entities: list[VeSyncSensorEntity] = []
-    for device in devices:
-        for description in SENSORS:
-            if not description.exists_fn(device):
-                continue
-            if description.state_value_fn is None or not is_air_fryer(device):
-                entities.append(VeSyncSensorEntity(device, description, coordinator))
-                continue
-            entities.append(
-                VeSyncSensorEntity(device, description, coordinator, chamber=1)
-            )
-            if device.is_dual_chamber:
-                entities.append(
-                    VeSyncSensorEntity(device, description, coordinator, chamber=2)
-                )
-
-    async_add_entities(entities, update_before_add=True)
+    config_entry.async_on_unload(stop_listening)
+    discover(coordinator.manager.devices)
 
 
 class VeSyncSensorEntity(VeSyncBaseEntity[VeSyncBaseDevice[Any]], SensorEntity):
@@ -517,7 +501,17 @@ class VeSyncSensorEntity(VeSyncBaseEntity[VeSyncBaseDevice[Any]], SensorEntity):
         elif self.entity_description.value_fn is not None:
             value = self.entity_description.value_fn(self.device)
         else:
-            return None
+            attribute = self.entity_description.source_attribute
+            value = (
+                cast(StateType, rgetattr(self.device.state, attribute))
+                if "." in attribute
+                else getattr(self.device.state, attribute, None)
+            )
+            # HA rejects unlisted enum states like pyvesync's "unknown".
+            options = self.entity_description.options
+            if options is not None and value not in options:
+                return None
+            return value
         if self._end_time_variance is None:
             return value
         if value is None:

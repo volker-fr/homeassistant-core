@@ -155,6 +155,10 @@ def fan_fixture():
         product_type="fan",
         state=Mock(
             aq_percent=None,
+            co2=None,
+            voc=None,
+            humidity=None,
+            hepa_filter_life=None,
             carbon_filter_life=None,
             pre_filter_life=None,
             filter_remain_day=None,
